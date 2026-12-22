@@ -2,6 +2,8 @@ module eureka::eureka {
 
     use std::string::{ String };
     use sui::{ 
+        address,
+        hex,
         package,
         display,
         event,
@@ -21,6 +23,7 @@ module eureka::eureka {
         get_print_job_id,
         get_print_job_printer_id,
         get_print_job_sculpt_id,
+        get_print_job_seal_resource_id,
         get_print_job_start_time,
         get_print_job_status,
         mutate_print_job_end_time,
@@ -45,6 +48,8 @@ module eureka::eureka {
     const EInvalidPrinterCap: u64 = 6;
     const EPrintJobNotFound: u64 = 7;
     const EPrinterIdMismatch: u64 = 8;
+    const ESealIdMismatch: u64 = 9;
+    const ESealIdNotOwnedByCustomer: u64 = 10;
 
     /// === Structs ===
     
@@ -595,12 +600,15 @@ module eureka::eureka {
 
     /// === Seal Authorization ===
     
-    /// Seal approval entry point for Seal SDK integration
-    /// Authorization is verified through PrintJob existence:
-    /// - Only sculpt owner can create PrintJob
-    /// - Therefore, PrintJob existence = authorized decryption access
+    /// Seal approval entry point for Seal SDK integration.
+    ///
+    /// `id` is the Seal identity of the file being decrypted. It must be the `seal_resource_id` of the
+    /// sculpt in the printer's current PrintJob (lowercase hex, no `0x`), and it must start with the
+    /// 32-byte address of the job's customer. Only the sculpt's minter can create a PrintJob for it, so
+    /// the customer is the minter. The prefix check is needed because `seal_resource_id` is free text at
+    /// mint: without it, anyone could mint a sculpt that copies another file's id.
     entry fun seal_approve(
-        _id: vector<u8>,
+        id: vector<u8>,
         printer: &Printer,
         printer_cap: &PrinterCap,
         ctx: &TxContext,
@@ -621,10 +629,24 @@ module eureka::eureka {
         // Verify PrintJob's printer_id matches this printer
         let job_printer_id = get_print_job_printer_id(print_job);
         assert!(job_printer_id == printer_id, EPrinterIdMismatch);
-        
-        // Note: We cannot directly compare _id (vector<u8>) with seal_resource_id (Option<String>)
-        // in Move, but the Seal SDK should ensure they match when calling this function.
-        // The key derivation should be based ONLY on package_id + _id, not on printer parameters.
+
+        // Verify the requested file is the one this PrintJob is for
+        let resource_id = get_print_job_seal_resource_id(print_job);
+        assert!(resource_id.is_some(), ESealIdMismatch);
+        assert!(resource_id.borrow().as_bytes() == &hex::encode(id), ESealIdMismatch);
+
+        // Verify the id belongs to the customer who authorized this job
+        assert!(has_prefix(&id, &address::to_bytes(get_print_job_customer(print_job))), ESealIdNotOwnedByCustomer);
+    }
+
+    fun has_prefix(bytes: &vector<u8>, prefix: &vector<u8>): bool {
+        if (bytes.length() < prefix.length()) return false;
+        let mut i = 0;
+        while (i < prefix.length()) {
+            if (bytes[i] != prefix[i]) return false;
+            i = i + 1;
+        };
+        true
     }
 
     /// === Test Only Functions ===
